@@ -11,7 +11,10 @@ from mutagen.flac import FLAC, Picture
 from mutagen.id3 import APIC, TDRC, TIT2, TPE1, ID3, ID3NoHeaderError
 from mutagen.mp4 import MP4, MP4Cover
 from PIL import Image
-from pytubefix import YouTube
+try:
+    from yt_dlp_adapter import YouTube
+except ImportError:
+    from pytubefix import YouTube
 
 # Referencia global al estado de la aplicación
 _app_state_ref = {}

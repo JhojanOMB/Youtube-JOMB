@@ -21,7 +21,7 @@ def check_for_updates_background(local_version, ui_status_cb=None, ui_show_dialo
     try:
         release = get_github_latest_release()
         if not release:
-            if ui_status_cb: ui_status_cb("No se pudo consultar actualizaciones.")
+            if ui_status_cb: ui_status_cb("No se pudo revisar actualizaciones. Revisa tu conexión e inténtalo más tarde.")
             return
         tag_name = release.get('tag_name') or release.get('name') or ''
         remote_version = tag_name.lstrip('vV') if tag_name else release.get('name','0.0.0')
@@ -36,4 +36,4 @@ def check_for_updates_background(local_version, ui_status_cb=None, ui_show_dialo
         else:
             if ui_status_cb: ui_status_cb(f"Versión actual: {local_version}")
     except Exception as e:
-        if ui_status_cb: ui_status_cb("Error comprobando actualizaciones")
+        if ui_status_cb: ui_status_cb("No se pudo revisar actualizaciones. Inténtalo más tarde.")
