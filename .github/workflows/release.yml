@@ -29,6 +29,7 @@ jobs:
           pip install pyinstaller
 
       - name: Compilar ejecutable con PyInstaller
+        shell: pwsh
         run: |
           pyinstaller --noconfirm --onefile --windowed --name "Youtube-JOMB" --icon "iconos/icono.ico" `
             --add-data "ui/styles;ui/styles" `
@@ -41,7 +42,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: dist/Youtube-JOMB.exe
-          tag_name: ${{ github.ref }}
+          tag_name: ${{ github.ref_name }}
           name: Release ${{ github.ref_name }}
           draft: false
           prerelease: false
