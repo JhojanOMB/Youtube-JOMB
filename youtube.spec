@@ -15,6 +15,7 @@ a = Analysis(
     datas=[
         (str(project / "VERSION"), "."),
         (str(project / "iconos" / "icono.ico"), "iconos"),
+        (str(project / "ui" / "logos" / "JOMB.svg"), "ui/logos"),
         (str(project / "ui" / "styles" / "dark.qss"), "ui/styles"),
         (str(project / "ui" / "icons"), "ui/icons"),
     ] + yt_dlp_datas + ejs_datas + node_datas + ffmpeg_datas,

@@ -1,9 +1,10 @@
-# utils.py
+"""Utilidades de nombres, red y versiones para Youtube-JOMB."""
+from __future__ import annotations
+
 import os
 import re
 import socket
 
-# Lista de extensiones conocidas para audio y video
 KNOWN_EXTS = {
     "mp3",
     "m4a",
@@ -20,56 +21,64 @@ KNOWN_EXTS = {
     "avi",
 }
 
+_WINDOWS_RESERVED = {
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+}
 
-def limpiar_nombre_simple(nombre):
-    """Elimina caracteres prohibidos en sistemas de archivos (Windows/Linux/Mac)
 
-    y elimina espacios en blanco innecesarios al inicio/final.
-    """
+def limpiar_nombre_simple(nombre: str | None) -> str:
+    """Elimina caracteres inválidos y nombres reservados básicos para archivos."""
     if not nombre:
         return ""
-    # Remover caracteres invalidos para nombres de archivo
     cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "", str(nombre))
-    # Limpiar espacios repetidos y de los extremos
-    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" .")
+    if not cleaned:
+        return ""
+    stem = cleaned.split(".", 1)[0].upper()
+    if stem in _WINDOWS_RESERVED:
+        return f"_{cleaned}"
     return cleaned
 
 
-def strip_known_extension(name):
-    """Remueve la extensión del nombre si coincide con la lista de formatos conocidos."""
+def strip_known_extension(name: str | None) -> str:
+    """Remueve la extensión del nombre si coincide con KNOWN_EXTS."""
     if not name:
         return ""
     base, ext = os.path.splitext(name)
-    if ext:
-        ext_clean = ext.lstrip(".").lower()
-        if ext_clean in KNOWN_EXTS:
-            return base
+    if ext and ext.lstrip(".").lower() in KNOWN_EXTS:
+        return base.rstrip(" .")
     return name
 
 
-def tiene_conexion(host="8.8.8.8", port=53, timeout=3):
-    """Verifica si hay conexión a internet activa.
-
-    Por defecto utiliza el DNS de Google (8.8.8.8:53) que es más rápido
-    y liviano que una resolución HTTP completa.
-    """
+def tiene_conexion(host: str = "8.8.8.8", port: int = 53, timeout: float = 3.0) -> bool:
+    """Verifica conectividad TCP sin mutar el timeout global de sockets."""
     try:
-        socket.setdefaulttimeout(timeout)
-        socket.socket(socket.AF_INET, socket.SOCK_STREAM).connect((host, port))
-        return True
-    except (socket.error, OSError):
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
         return False
 
 
-def version_tuple(v):
-    """Convierte un string de versión (ej: '1.2.3b') en una tupla de enteros (1, 2, 3)
+def version_tuple(version: str | tuple[int, ...] | None) -> tuple[int, ...]:
+    """Convierte una versión (ej. '1.2.3') en tupla numérica normalizada."""
+    if isinstance(version, tuple):
+        parts = [int(x) for x in version]
+    else:
+        raw = str(version or "")
+        # Ignora sufijos de pre-release tras '-' para no inflar la tupla
+        core = raw.split("-", 1)[0]
+        matches = re.findall(r"\d+", core)
+        parts = [int(x) for x in matches] if matches else [0]
+    return tuple(parts)
 
-    para permitir comparaciones numéricas directas.
-    """
-    parts = re.findall(r"\d+", str(v))
-    return tuple(int(x) for x in parts) if parts else (0,)
 
-
-def is_newer_version(remote, local):
-    """Retorna True si la versión remota es numéricamente superior a la versión local."""
-    return version_tuple(remote) > version_tuple(local)
+def is_newer_version(remote: str, local: str) -> bool:
+    """Retorna True si remote es mayor que local, igualando longitudes con ceros."""
+    r_parts = list(version_tuple(remote))
+    l_parts = list(version_tuple(local))
+    size = max(len(r_parts), len(l_parts))
+    r_parts.extend([0] * (size - len(r_parts)))
+    l_parts.extend([0] * (size - len(l_parts)))
+    return tuple(r_parts) > tuple(l_parts)

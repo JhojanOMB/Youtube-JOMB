@@ -6,14 +6,14 @@ from ctypes import wintypes
 import os
 import re
 import sys
-import traceback
 from pathlib import Path
 
 from PySide6.QtCore import QPoint, QSize, Qt, QThread, QTimer, Slot
-from PySide6.QtGui import QColor, QFont, QFontDatabase, QIcon, QImage, QPixmap
+from PySide6.QtGui import QColor, QFont, QFontDatabase, QIcon, QImage, QPalette, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
+    QFileDialog,
     QFrame,
     QGraphicsDropShadowEffect,
     QHBoxLayout,
@@ -34,6 +34,7 @@ from workers import AnalysisWorker, DownloadWorker
 
 APP_NAME = "Youtube-JOMB"
 AUDIO_QUALITIES = ["320 kb/s", "256 kb/s", "192 kb/s", "128 kb/s"]
+ANALYSIS_TIMEOUT_MS = 25000
 
 
 def resource_path(*parts: str) -> Path:
@@ -44,6 +45,19 @@ def resource_path(*parts: str) -> Path:
 def _icon(name: str) -> QIcon:
     path = resource_path("ui", "icons", name)
     return QIcon(str(path)) if path.is_file() else QIcon()
+
+
+def _brand_icon() -> QIcon:
+    for candidate in (
+        resource_path("ui", "logos", "JOMB.svg"),
+        resource_path("ui", "logos", "JOMB.webp"),
+        resource_path("ui", "logos", "JOMB.png"),
+    ):
+        if candidate.is_file():
+            icon = QIcon(str(candidate))
+            if not icon.isNull():
+                return icon
+    return QIcon()
 
 
 def _add_shadow(widget: QWidget, blur: int = 30, alpha: int = 85) -> None:
@@ -70,9 +84,14 @@ def _apply_windows_backdrop(hwnd: int) -> str:
         set_dwm_attribute.restype = ctypes.c_long
         set_dwm_attribute(window, 20, ctypes.byref(dark), ctypes.sizeof(dark))
         backdrop = ctypes.c_int(2)  # DWMSBT_MAINWINDOW (Mica)
+
         class Margins(ctypes.Structure):
-            _fields_ = [("left", ctypes.c_int), ("right", ctypes.c_int),
-                        ("top", ctypes.c_int), ("bottom", ctypes.c_int)]
+            _fields_ = [
+                ("left", ctypes.c_int),
+                ("right", ctypes.c_int),
+                ("top", ctypes.c_int),
+                ("bottom", ctypes.c_int),
+            ]
 
         margins = Margins(-1, -1, -1, -1)
         dwmapi.DwmExtendFrameIntoClientArea.argtypes = [wintypes.HWND, ctypes.POINTER(Margins)]
@@ -99,7 +118,11 @@ def _apply_windows_backdrop(hwnd: int) -> str:
             ]
 
         accent = AccentPolicy(4, 2, 0xA61A1028, 0)  # ACCENT_ENABLE_ACRYLICBLURBEHIND
-        data = CompositionData(19, ctypes.cast(ctypes.pointer(accent), ctypes.c_void_p), ctypes.sizeof(accent))
+        data = CompositionData(
+            19,
+            ctypes.cast(ctypes.pointer(accent), ctypes.c_void_p),
+            ctypes.sizeof(accent),
+        )
         apply_composition = user32.SetWindowCompositionAttribute
         apply_composition.argtypes = [wintypes.HWND, ctypes.POINTER(CompositionData)]
         apply_composition.restype = ctypes.c_int
@@ -115,26 +138,24 @@ class TitleBar(QWidget):
         self.window = window
         self._drag_offset: QPoint | None = None
         self.setObjectName("titleBar")
-        self.setFixedHeight(48)
+        self.setFixedHeight(44)
         row = QHBoxLayout(self)
         row.setContentsMargins(2, 2, 2, 2)
         row.setSpacing(8)
 
-        brand = QLabel("J")
-        brand.setObjectName("brandMark")
+        brand = QLabel()
+        brand.setObjectName("brandLogo")
         brand.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        brand.setFixedSize(34, 34)
+        brand.setFixedSize(32, 32)
+        brand.setAccessibleName("Youtube JOMB")
+        brand_icon = _brand_icon()
+        if not brand_icon.isNull():
+            brand.setPixmap(brand_icon.pixmap(QSize(27, 27)))
         row.addWidget(brand)
 
-        brand_text = QVBoxLayout()
-        brand_text.setSpacing(0)
-        title = QLabel("Youtube JOMB")
+        title = QLabel("Youtube-JOMB")
         title.setObjectName("brandTitle")
-        subtitle = QLabel("VIDEO  ·  AUDIO")
-        subtitle.setObjectName("brandSubtitle")
-        brand_text.addWidget(title)
-        brand_text.addWidget(subtitle)
-        row.addLayout(brand_text)
+        row.addWidget(title)
         row.addStretch(1)
 
         self.minimize_button = self._control("Minimizar", "minimize.svg")
@@ -189,13 +210,19 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(APP_NAME)
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Window)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        self.setMinimumSize(760, 700)
-        self.resize(960, 760)
+        self.setMinimumSize(720, 600)
+        self.resize(880, 640)
         self._thread: QThread | None = None
         self._worker = None
         self._active_task = ""
         self._analysis_data: dict = {}
+        self._closing = False
+        self._silent_analysis = False
         self._state = storage.load_app_state()
+
+        self._analysis_watchdog = QTimer(self)
+        self._analysis_watchdog.setSingleShot(True)
+        self._analysis_watchdog.timeout.connect(self._on_analysis_timeout)
 
         root = QWidget(self)
         root.setObjectName("windowRoot")
@@ -207,43 +234,27 @@ class MainWindow(QMainWindow):
         self.shell.setObjectName("glassShell")
         shell_layout = QVBoxLayout(self.shell)
         shell_layout.setContentsMargins(20, 14, 20, 16)
-        shell_layout.setSpacing(13)
+        shell_layout.setSpacing(14)
         _add_shadow(self.shell, 40, 105)
         outer.addWidget(self.shell)
 
         self.title_bar = TitleBar(self)
         shell_layout.addWidget(self.title_bar)
 
-        hero = QVBoxLayout()
-        hero.setSpacing(3)
-        eyebrow = QLabel("DESCARGAS CON CALIDAD ORIGINAL")
-        eyebrow.setProperty("role", "eyebrow")
-        self.heading = QLabel("Tu contenido, listo para guardar.")
-        self.heading.setProperty("role", "heading")
-        self.description = QLabel("Pega un enlace de YouTube para analizar audio y vídeo disponibles.")
-        self.description.setProperty("role", "muted")
-        hero.addWidget(eyebrow)
-        hero.addWidget(self.heading)
-        hero.addWidget(self.description)
-        shell_layout.addLayout(hero)
-
         link_card, link_layout = self._card()
-        link_heading = QLabel("ENLACE DE YOUTUBE")
-        link_heading.setProperty("role", "eyebrow")
-        link_layout.addWidget(link_heading)
         link_row = QHBoxLayout()
         link_row.setSpacing(10)
         self.url_input = QLineEdit()
-        self.url_input.setPlaceholderText("https://www.youtube.com/watch?v=…")
+        self.url_input.setPlaceholderText("Pega un enlace de YouTube...")
         self.url_input.setAccessibleName("Enlace de YouTube")
         self.url_input.setClearButtonEnabled(True)
         self.url_input.setText(self._state.get("last_url", ""))
-        self.analyze_button = QPushButton("Analizar enlace")
+        self.analyze_button = QPushButton("Analizar")
         self.analyze_button.setObjectName("primaryButton")
-        self.analyze_button.setMinimumWidth(150)
+        self.analyze_button.setMinimumWidth(135)
         self.analyze_button.setAccessibleName("Analizar enlace de YouTube")
-        self.analyze_button.clicked.connect(self.analyze_url)
-        self.url_input.returnPressed.connect(self.analyze_url)
+        self.analyze_button.clicked.connect(lambda: self.analyze_url(silent=False))
+        self.url_input.returnPressed.connect(lambda: self.analyze_url(silent=False))
         link_row.addWidget(self.url_input, 1)
         link_row.addWidget(self.analyze_button)
         link_layout.addLayout(link_row)
@@ -266,7 +277,7 @@ class MainWindow(QMainWindow):
         self.video_duration = QLabel("")
         self.video_duration.setProperty("role", "small")
         preview_text = QVBoxLayout()
-        preview_text.setSpacing(7)
+        preview_text.setSpacing(6)
         preview_text.addWidget(self.video_title)
         preview_text.addWidget(self.video_author)
         preview_text.addWidget(self.video_duration)
@@ -283,6 +294,9 @@ class MainWindow(QMainWindow):
         self.mode_combo = QComboBox()
         self.mode_combo.addItems(["Vídeo · MP4", "Audio · MP3"])
         self.mode_combo.setAccessibleName("Formato de salida")
+        last_type = self._state.get("last_type", "")
+        if last_type in ("Vídeo · MP4", "Audio · MP3"):
+            self.mode_combo.setCurrentText(last_type)
         self.quality_combo = QComboBox()
         self.quality_combo.addItem("Analiza un enlace primero")
         self.quality_combo.setAccessibleName("Calidad de salida")
@@ -302,7 +316,7 @@ class MainWindow(QMainWindow):
         self.folder_input = QLineEdit(default_folder)
         self.folder_input.setAccessibleName("Carpeta de destino")
         self.folder_input.setClearButtonEnabled(True)
-        self.browse_button = QPushButton("Elegir carpeta")
+        self.browse_button = QPushButton("Elegir")
         self.browse_button.setIcon(_icon("folder.svg"))
         self.browse_button.setAccessibleName("Elegir carpeta de destino")
         self.browse_button.clicked.connect(self.choose_folder)
@@ -319,13 +333,13 @@ class MainWindow(QMainWindow):
         footer_layout.setContentsMargins(4, 2, 4, 2)
         footer_layout.setSpacing(8)
         action_row = QHBoxLayout()
-        self.status_label = QLabel("Listo para analizar un enlace.")
+        self.status_label = QLabel("Listo. Pega un enlace y pulsa Analizar.")
         self.status_label.setProperty("role", "status")
         self.speed_label = QLabel("")
         self.speed_label.setProperty("role", "small")
-        self.download_button = QPushButton("Iniciar descarga")
+        self.download_button = QPushButton("Descargar")
         self.download_button.setObjectName("primaryButton")
-        self.download_button.setMinimumWidth(185)
+        self.download_button.setMinimumWidth(160)
         self.download_button.setAccessibleName("Iniciar descarga")
         self.download_button.setEnabled(False)
         self.download_button.clicked.connect(self.start_download)
@@ -333,14 +347,16 @@ class MainWindow(QMainWindow):
         action_row.addWidget(self.speed_label)
         action_row.addWidget(self.download_button)
         footer_layout.addLayout(action_row)
+
         self.progress_bar = QProgressBar()
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
         self.progress_bar.setTextVisible(False)
         footer_layout.addWidget(self.progress_bar)
-        self.log_label = QLabel("Privado · los archivos se guardan en tu equipo")
-        self.log_label.setProperty("role", "small")
+
         footer_row = QHBoxLayout()
+        self.log_label = QLabel("")
+        self.log_label.setProperty("role", "small")
         footer_row.addWidget(self.log_label, 1)
         self.size_grip = QSizeGrip(self.shell)
         self.size_grip.setToolTip("Redimensionar ventana")
@@ -348,9 +364,12 @@ class MainWindow(QMainWindow):
         footer_layout.addLayout(footer_row)
         shell_layout.addWidget(footer)
 
+        for field in (self.url_input, self.filename_input, self.folder_input):
+            pal = field.palette()
+            pal.setColor(QPalette.ColorRole.PlaceholderText, QColor("#9388aa"))
+            field.setPalette(pal)
+
         self._load_stylesheet()
-        if self._state.get("last_url"):
-            QTimer.singleShot(220, self.analyze_url)
 
     @staticmethod
     def _card() -> tuple[QFrame, QVBoxLayout]:
@@ -395,8 +414,6 @@ class MainWindow(QMainWindow):
             self.title_bar.maximize_button.setAccessibleName("Restaurar")
 
     def choose_folder(self) -> None:
-        from PySide6.QtWidgets import QFileDialog
-
         folder = QFileDialog.getExistingDirectory(
             self, "Elegir carpeta de destino", self.folder_input.text()
         )
@@ -409,9 +426,10 @@ class MainWindow(QMainWindow):
         audio_mode = self.mode_combo.currentIndex() == 1
         available = self._analysis_data.get("has_audio" if audio_mode else "has_video", False)
         self.download_button.setEnabled(not busy and bool(self._analysis_data) and available)
-        self.url_input.setEnabled(not busy)
+        # Mantener url_input editable durante análisis para poder borrar o pegar otro enlace
+        self.url_input.setEnabled(not (busy and task == "download"))
         self.mode_combo.setEnabled(not busy)
-        self.quality_combo.setEnabled(not busy)
+        self.quality_combo.setEnabled(not busy and bool(self._analysis_data) and available)
         self.filename_input.setEnabled(not busy)
         self.folder_input.setEnabled(not busy)
         self.browse_button.setEnabled(not busy)
@@ -422,6 +440,8 @@ class MainWindow(QMainWindow):
             self.progress_bar.setRange(0, 100)
 
     def _start_worker(self, worker) -> None:
+        if self._thread is not None:
+            return
         thread = QThread(self)
         self._thread = thread
         self._worker = worker
@@ -434,33 +454,57 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def _thread_finished(self) -> None:
+        self._analysis_watchdog.stop()
         thread = self._thread
         self._worker = None
         self._thread = None
-        if thread:
+        if thread is not None:
             thread.deleteLater()
-        self._set_busy(False)
+        if not self._closing:
+            self._set_busy(False)
 
     @Slot()
-    def analyze_url(self) -> None:
+    def _on_analysis_timeout(self) -> None:
+        if self._active_task != "analysis":
+            return
+        cancel = getattr(self._worker, "cancel", None)
+        if callable(cancel):
+            try:
+                cancel()
+            except Exception:
+                pass
+        self._worker = None
+        self._thread = None
+        self._set_busy(False)
+        self._show_error(
+            "El análisis tardó demasiado. Ya puedes cambiar o borrar el enlace.",
+            popup=False,
+        )
+
+    @Slot()
+    def analyze_url(self, silent: bool = False) -> None:
+        if self._thread is not None:
+            return
         url = self.url_input.text().strip()
         if not url:
-            self._show_error("Pega un enlace de YouTube para continuar.")
+            self._show_error("Pega un enlace de YouTube para continuar.", popup=not silent)
             return
         if not re.match(r"^https?://", url, re.I):
-            self._show_error("El enlace debe comenzar con https://")
+            self._show_error("El enlace debe comenzar con http:// o https://", popup=not silent)
             return
 
         self._analysis_data = {}
+        self._silent_analysis = silent
         self.download_button.setEnabled(False)
-        self.video_title.setText("Analizando el enlace…")
+        self.video_title.setText("Analizando...")
         self.video_author.setText("Conectando con YouTube")
         self.thumbnail.setPixmap(QPixmap())
-        self.thumbnail.setText("Cargando vista previa")
+        self.thumbnail.setText("Cargando...")
         self.status_label.setProperty("tone", "")
         self._repolish(self.status_label)
-        self.status_label.setText("Conectando y buscando formatos disponibles…")
+        self.status_label.setText("Buscando formatos disponibles…")
         self._set_busy(True, "analysis")
+        self._analysis_watchdog.start(ANALYSIS_TIMEOUT_MS)
         self._state["last_url"] = url
         storage.save_app_state(self._state)
 
@@ -471,6 +515,9 @@ class MainWindow(QMainWindow):
 
     @Slot(dict)
     def _on_analysis_ready(self, result: dict) -> None:
+        if self._closing:
+            return
+        self._analysis_watchdog.stop()
         self._analysis_data = result
         self.video_title.setText(result.get("title") or "Video de YouTube")
         self.video_author.setText(result.get("author") or "Canal de YouTube")
@@ -479,7 +526,7 @@ class MainWindow(QMainWindow):
             minutes, seconds = divmod(int(duration), 60)
             hours, minutes = divmod(minutes, 60)
             formatted = f"{hours}:{minutes:02d}:{seconds:02d}" if hours else f"{minutes}:{seconds:02d}"
-            self.video_duration.setText(f"Duración  ·  {formatted}")
+            self.video_duration.setText(f"Duración · {formatted}")
         else:
             self.video_duration.setText("")
 
@@ -497,7 +544,7 @@ class MainWindow(QMainWindow):
                 self.thumbnail.setPixmap(pixmap.copy(x, y, self.thumbnail.width(), self.thumbnail.height()))
                 self.thumbnail.setText("")
         else:
-            self.thumbnail.setText("Vista previa no disponible")
+            self.thumbnail.setText("Sin vista previa")
 
         safe_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", result.get("title") or "video")
         self.filename_input.setText(safe_name[:160].strip(" .") or "video")
@@ -506,8 +553,8 @@ class MainWindow(QMainWindow):
         self.progress_bar.setValue(0)
         self.status_label.setProperty("tone", "success")
         self._repolish(self.status_label)
-        self.status_label.setText("Enlace listo. Elige formato y calidad.")
-        self.log_label.setText("Formatos disponibles cargados")
+        self.status_label.setText("Enlace listo.")
+        self.log_label.setText("")
 
     @Slot()
     def _sync_qualities(self) -> None:
@@ -526,6 +573,8 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def start_download(self) -> None:
+        if self._thread is not None:
+            return
         if not self._analysis_data:
             self._show_error("Primero analiza un enlace de YouTube.")
             return
@@ -563,16 +612,21 @@ class MainWindow(QMainWindow):
         worker.status.connect(self._on_status)
         worker.progress.connect(self._on_progress)
         worker.completed.connect(self._on_download_complete)
+        worker.cancelled.connect(self._on_download_cancelled)
         worker.error.connect(self._on_worker_error)
         self._start_worker(worker)
 
     @Slot(str)
     def _on_status(self, text: str) -> None:
+        if self._closing:
+            return
         self.status_label.setText(text)
         self.log_label.setText(text)
 
     @Slot(int, float)
     def _on_progress(self, percent: int, bytes_per_second: float) -> None:
+        if self._closing:
+            return
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(percent)
         if bytes_per_second > 0:
@@ -586,6 +640,8 @@ class MainWindow(QMainWindow):
 
     @Slot(str)
     def _on_download_complete(self, output: str) -> None:
+        if self._closing:
+            return
         self.status_label.setProperty("tone", "success")
         self._repolish(self.status_label)
         self.status_label.setText("Descarga completada.")
@@ -593,18 +649,33 @@ class MainWindow(QMainWindow):
         self.speed_label.clear()
         self.progress_bar.setValue(100)
 
+    @Slot()
+    def _on_download_cancelled(self) -> None:
+        if self._closing:
+            return
+        self.status_label.setProperty("tone", "")
+        self._repolish(self.status_label)
+        self.status_label.setText("Descarga cancelada.")
+        self.speed_label.clear()
+        self.progress_bar.setValue(0)
+
     @Slot(str)
     def _on_worker_error(self, error: str) -> None:
-        self._show_error(self._friendly_error(error))
+        if self._closing:
+            return
+        self._analysis_watchdog.stop()
+        silent = self._active_task == "analysis" and self._silent_analysis
+        self._show_error(self._friendly_error(error), popup=not silent)
 
-    def _show_error(self, message: str) -> None:
+    def _show_error(self, message: str, popup: bool = True) -> None:
         self.status_label.setProperty("tone", "error")
         self._repolish(self.status_label)
         self.status_label.setText(message)
-        self.log_label.setText("La operación no se pudo completar")
+        self.log_label.setText("")
         if self._active_task == "download":
             self.speed_label.clear()
-        QMessageBox.warning(self, "No se pudo completar", message)
+        if popup:
+            QMessageBox.warning(self, "No se pudo completar", message)
 
     @staticmethod
     def _friendly_error(error: str) -> str:
@@ -633,14 +704,23 @@ class MainWindow(QMainWindow):
         widget.update()
 
     def closeEvent(self, event) -> None:
-        if self._thread and self._thread.isRunning():
-            QMessageBox.information(
-                self,
-                "Trabajo en curso",
-                "Espera a que termine el análisis o la descarga antes de cerrar la app.",
-            )
-            event.ignore()
-            return
+        self._closing = True
+        self._analysis_watchdog.stop()
+        thread = self._thread
+        worker = self._worker
+        if thread is not None and thread.isRunning():
+            thread.requestInterruption()
+            cancel = getattr(worker, "cancel", None)
+            if callable(cancel):
+                try:
+                    cancel()
+                except Exception:
+                    pass
+            thread.quit()
+            if not thread.wait(2500):
+                print("Advertencia: el hilo de trabajo no cerró a tiempo; se omite terminate().")
+        self._worker = None
+        self._thread = None
         event.accept()
 
 
@@ -649,9 +729,9 @@ def main() -> int:
     app.setApplicationName(APP_NAME)
     app.setOrganizationName("Youtube-JOMB")
     app.setStyle("Fusion")
-    icon_path = resource_path("iconos", "icono.ico")
-    if icon_path.is_file():
-        app.setWindowIcon(QIcon(str(icon_path)))
+    icon = _brand_icon()
+    if not icon.isNull():
+        app.setWindowIcon(icon)
 
     font_path = resource_path("ui", "fonts", "Outfit-Variable.ttf")
     if font_path.is_file():
@@ -660,7 +740,6 @@ def main() -> int:
     app.setFont(QFont("Outfit" if "outfit" in families else "Segoe UI", 10))
 
     window = MainWindow()
-    app.aboutToQuit.connect(lambda: None)
     window.show()
     return app.exec()
 

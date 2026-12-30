@@ -1,29 +1,16 @@
-# yt_dlp_adapter.py
-"""
-Adaptador de yt-dlp que expone una interfaz compatible con pytubefix,
-para migrar el motor de descarga sin reescribir toda la GUI.
-
-Clases proporcionadas:
-    - YTDLYouTube  (emula pytubefix.YouTube)
-    - YTDLStream   (emula pytubefix.Stream)
-    - YTDLStreamList (emula pytubefix.StreamQuery / resultado de .filter())
-
-Uso:
-    from yt_dlp_adapter import YouTube
-    yt = YouTube(url, client="WEB")
-    streams = yt.streams.filter(only_audio=True).order_by("abr").desc()
-"""
+"""Adaptador de yt-dlp compatible con la interfaz de pytubefix."""
 from __future__ import annotations
 
 import os
 import shutil
+import threading
 from typing import Callable, List, Optional
 
 import yt_dlp
 
 
 def _find_node_runtime() -> Optional[str]:
-    """Find Node on PATH or in the bundled nodejs-wheel package."""
+    """Busca Node en PATH o dentro del paquete nodejs-wheel."""
     node_path = shutil.which("node") or shutil.which("node.exe")
     if node_path:
         return node_path
@@ -33,11 +20,15 @@ def _find_node_runtime() -> Optional[str]:
     except ImportError:
         return None
 
-    if os.name == "nt":
-        candidate = os.path.join(ROOT_DIR, "node.exe")
-    else:
-        candidate = os.path.join(ROOT_DIR, "bin", "node")
-    return candidate if os.path.isfile(candidate) else None
+    candidates = [
+        os.path.join(ROOT_DIR, "node.exe"),
+        os.path.join(ROOT_DIR, "bin", "node.exe"),
+        os.path.join(ROOT_DIR, "bin", "node"),
+    ]
+    for candidate in candidates:
+        if os.path.isfile(candidate):
+            return candidate
+    return None
 
 
 class YTDLStream:
@@ -59,21 +50,16 @@ class YTDLStream:
     def __init__(self, fmt: dict, info: "YTDLYouTube"):
         self._fmt = fmt
         self._info = info
-        self._format_id = fmt.get("format_id", "")
+        self._format_id = str(fmt.get("format_id") or "")
 
-    # -------- propiedades compatibles con pytubefix.Stream --------
     @property
     def abr(self):
-        """Audio bitrate en kbps (float) o None."""
         return self._fmt.get("abr")
 
     @property
     def resolution(self):
-        """Ej: '1080p', '720p' o None para solo audio."""
-        h = self._fmt.get("height")
-        if h:
-            return f"{h}p"
-        return None
+        height = self._fmt.get("height")
+        return f"{height}p" if height else None
 
     @property
     def fps(self):
@@ -81,7 +67,6 @@ class YTDLStream:
 
     @property
     def is_progressive(self):
-        """True si el formato trae video y audio juntos."""
         return (
             self._fmt.get("vcodec") not in (None, "none")
             and self._fmt.get("acodec") not in (None, "none")
@@ -103,7 +88,6 @@ class YTDLStream:
 
     @property
     def subtype(self):
-        """Extensión: mp4, webm, m4a, etc."""
         return self._fmt.get("ext")
 
     @property
@@ -113,104 +97,127 @@ class YTDLStream:
 
     @property
     def filesize(self):
-        """Tamaño aproximado en bytes (0 si no se conoce)."""
         return self._fmt.get("filesize") or self._fmt.get("filesize_approx") or 0
 
     @property
     def format_id(self):
         return self._format_id
 
-    # -------- descarga --------
-    def download(self, output_path: Optional[str] = None,
-                 filename: Optional[str] = None,
-                 filename_prefix: Optional[str] = None) -> str:
-        """
-        Descarga este formato individual usando yt-dlp.
-        Retorna la ruta del archivo de salida.
-        """
-        os.makedirs(output_path or ".", exist_ok=True)
+    def _build_format_selectors(self) -> List[str]:
+        selectors: List[str] = []
+        if self._format_id:
+            selectors.append(self._format_id)
+        if self.only_audio:
+            selectors.extend([
+                "bestaudio[ext=m4a]/bestaudio/best",
+                "bestaudio/best",
+            ])
+        elif self.only_video:
+            selectors.extend([
+                "bestvideo[ext=mp4]/bestvideo/best",
+                "bestvideo/best",
+            ])
+        else:
+            selectors.extend([
+                "best[ext=mp4]/best",
+                "bestvideo*+bestaudio/best",
+            ])
+        return list(dict.fromkeys(selectors))
 
-        # Construir plantilla de salida
+    def download(
+        self,
+        output_path: Optional[str] = None,
+        filename: Optional[str] = None,
+        filename_prefix: Optional[str] = None,
+    ) -> str:
+        target_dir = output_path or "."
+        os.makedirs(target_dir, exist_ok=True)
+
         if filename:
-            out_tmpl = os.path.join(output_path, filename)
+            out_tmpl = os.path.join(target_dir, filename)
         elif filename_prefix:
             ext = self._fmt.get("ext", "mp4")
-            out_tmpl = os.path.join(
-                output_path,
-                f"{filename_prefix}%(title)s.{ext}",
-            )
+            out_tmpl = os.path.join(target_dir, f"{filename_prefix}%(title)s.{ext}")
         else:
             ext = self._fmt.get("ext", "mp4")
-            out_tmpl = os.path.join(
-                output_path,
-                f"%(title)s.{ext}",
-            )
+            out_tmpl = os.path.join(target_dir, f"%(title)s.{ext}")
 
-        # Hook de progreso compatible con pytubefix: on_progress(stream, chunk, bytes_remaining)
         hooks: List[Callable] = []
-        if self._info._progress_callbacks:
-            def make_hook(stream_obj: "YTDLStream"):
-                last_downloaded = [0]
+        callbacks = self._info.get_progress_callbacks()
+        if callbacks:
+            last_downloaded = [0]
 
-                def hook(d):
-                    if d.get("status") == "downloading":
-                        downloaded = d.get("downloaded_bytes", 0)
-                        total = (
-                            d.get("total_bytes")
-                            or d.get("total_bytes_estimate")
-                            or 0
-                        )
-                        bytes_remaining = max(0, total - downloaded)
-                        chunk = downloaded - last_downloaded[0]
-                        last_downloaded[0] = downloaded
-                        for cb in self._info._progress_callbacks:
-                            try:
-                                cb(stream_obj, chunk, bytes_remaining)
-                            except Exception:
-                                pass
+            def hook(d):
+                if d.get("status") == "downloading":
+                    downloaded = d.get("downloaded_bytes", 0)
+                    total = (
+                        d.get("total_bytes")
+                        or d.get("total_bytes_estimate")
+                        or 0
+                    )
+                    bytes_remaining = max(0, total - downloaded)
+                    chunk = max(0, downloaded - last_downloaded[0])
+                    last_downloaded[0] = downloaded
+                    for cb in callbacks:
+                        try:
+                            cb(self, chunk, bytes_remaining)
+                        except Exception:
+                            pass
 
-                return hook
+            hooks = [hook]
 
-            hooks = [make_hook(self)]
-
-        ydl_opts = {
-            "format": self._format_id,
+        base_opts = {
             "outtmpl": out_tmpl,
             "quiet": True,
             "no_warnings": True,
-            "ffmpeg_location": self._info.ffmpeg_path,
+            "noplaylist": True,
+            "socket_timeout": self._info.socket_timeout,
+            "retries": 2,
+            "fragment_retries": 2,
             "progress_hooks": hooks,
+            "js_runtimes": self._info.js_runtimes,
         }
+        ffmpeg_path = self._info.ffmpeg_path
+        if ffmpeg_path:
+            base_opts["ffmpeg_location"] = ffmpeg_path
         if self._info.extractor_args:
-            ydl_opts["extractor_args"] = self._info.extractor_args
-        if self._info.js_runtimes:
-            ydl_opts["js_runtimes"] = self._info.js_runtimes
+            base_opts["extractor_args"] = self._info.extractor_args
 
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            ydl.download([self._info.url])
+        last_exc: Optional[Exception] = None
+        for fmt_selector in self._build_format_selectors():
+            ydl_opts = dict(base_opts)
+            ydl_opts["format"] = fmt_selector
+            try:
+                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    ydl.download([self._info.url])
+                last_exc = None
+                break
+            except Exception as exc:
+                last_exc = exc
+                if "requested format is not available" not in str(exc).lower():
+                    raise
 
-        # Devolver ruta del archivo. Si se dio filename exacto, usarla.
+        if last_exc is not None:
+            raise last_exc
+
         if filename:
-            return os.path.join(output_path, filename)
+            return os.path.join(target_dir, filename)
         return out_tmpl
 
 
 class YTDLStreamList:
-    """Emula el resultado de yt.streams.filter(...).order_by(...).desc()"""
+    """Emula el resultado de yt.streams.filter(...).order_by(...).desc()."""
 
     def __init__(self, formats: List, info: "YTDLYouTube"):
-        self._streams = []
-        for f in formats:
-            if isinstance(f, YTDLStream):
-                self._streams.append(f)
-            else:
-                self._streams.append(YTDLStream(f, info))
+        self._streams: List[YTDLStream] = [
+            fmt if isinstance(fmt, YTDLStream) else YTDLStream(fmt, info)
+            for fmt in formats
+        ]
         self._info = info
         self._field: Optional[str] = None
 
     def filter(self, **kwargs) -> "YTDLStreamList":
         result = list(self._streams)
-
         if kwargs.get("only_audio"):
             result = [s for s in result if s.only_audio]
         if kwargs.get("only_video"):
@@ -220,7 +227,6 @@ class YTDLStreamList:
         if "file_extension" in kwargs:
             ext = kwargs["file_extension"]
             result = [s for s in result if s.subtype == ext]
-
         return YTDLStreamList(result, self._info)
 
     def order_by(self, field: str) -> "YTDLStreamList":
@@ -235,28 +241,29 @@ class YTDLStreamList:
 
     def _sort(self, reverse: bool) -> "YTDLStreamList":
         field = self._field
+        streams = list(self._streams)
         if field == "abr":
-            self._streams.sort(key=lambda s: s.abr or 0, reverse=reverse)
+            streams.sort(key=lambda s: s.abr or 0, reverse=reverse)
         elif field == "resolution":
 
-            def res_key(s):
-                r = s.resolution
-                if r and r.endswith("p"):
+            def res_key(s: YTDLStream) -> int:
+                res = s.resolution
+                if res and res.endswith("p"):
                     try:
-                        return int(r[:-1])
+                        return int(res[:-1])
                     except ValueError:
                         return 0
                 return 0
 
-            self._streams.sort(key=res_key, reverse=reverse)
-        return self
+            streams.sort(key=res_key, reverse=reverse)
+        return YTDLStreamList(streams, self._info)
 
-    def first(self):
+    def first(self) -> Optional[YTDLStream]:
         return self._streams[0] if self._streams else None
 
-    def get_highest_resolution(self):
-        self._sort(reverse=True)
-        return self._streams[0] if self._streams else None
+    def get_highest_resolution(self) -> Optional[YTDLStream]:
+        ordered = self._sort(reverse=True)
+        return ordered._streams[0] if ordered._streams else None
 
     def __iter__(self):
         return iter(self._streams)
@@ -271,71 +278,85 @@ class YTDLStreamList:
 class YTDLYouTube:
     """Emula pytubefix.YouTube sobre yt-dlp."""
 
-    def __init__(self, url: str, client: str = "WEB",
-                 on_progress_callback: Optional[Callable] = None):
+    def __init__(
+        self,
+        url: str,
+        client: str = "WEB",
+        on_progress_callback: Optional[Callable] = None,
+        socket_timeout: float = 15.0,
+    ):
         self.url = url
         self.client = client
-        self.extractor_args = {}
+        self.socket_timeout = socket_timeout
+        self.extractor_args: dict = {}
         node_path = _find_node_runtime()
-        self.js_runtimes = {"node": {"path": node_path}} if node_path else {}
+        self.js_runtimes = {"node": {"path": node_path}} if node_path else {"node": {}}
         self._info: Optional[dict] = None
+        self._callbacks_lock = threading.Lock()
         self._progress_callbacks: List[Callable] = []
         if on_progress_callback:
             self._progress_callbacks.append(on_progress_callback)
         self._fetch_info()
 
     @property
-    def ffmpeg_path(self) -> str:
-        import imageio_ffmpeg as ffmpeg_mod
+    def ffmpeg_path(self) -> Optional[str]:
+        try:
+            import imageio_ffmpeg as ffmpeg_mod
 
-        return ffmpeg_mod.get_ffmpeg_exe()
+            return ffmpeg_mod.get_ffmpeg_exe()
+        except Exception:
+            return shutil.which("ffmpeg")
 
     def _fetch_info(self) -> None:
-        # Opciones base: NO usamos 'format: all' porque hace que yt-dlp
-        # filtre incorrectamente los formatos disponibles.
         base_opts = {
             "quiet": True,
             "no_warnings": True,
+            "noplaylist": True,
             "extract_flat": False,
+            "socket_timeout": self.socket_timeout,
+            "retries": 1,
+            "js_runtimes": self.js_runtimes,
         }
-        if self.js_runtimes:
-            base_opts["js_runtimes"] = self.js_runtimes
 
-        def build_opts(client_name: str) -> dict:
+        def build_opts(client_name: Optional[str]) -> dict:
             opts = dict(base_opts)
-            if client_name == "ANDROID":
-                opts["extractor_args"] = {"youtube": {"player_client": ["android"]}}
-            elif client_name == "WEB":
-                opts["extractor_args"] = {"youtube": {"player_client": ["web"]}}
-            elif client_name == "IOS":
-                opts["extractor_args"] = {"youtube": {"player_client": ["ios"]}}
+            if client_name:
+                opts["extractor_args"] = {
+                    "youtube": {"player_client": [client_name.lower()]}
+                }
             return opts
 
-        # Intentar clientes en orden: el solicitado por el usuario, luego predeterminado,
-        # luego ANDROID, WEB, IOS como fallback.
-        candidates = [self.client] if self.client else []
-        candidates += [None, "ANDROID", "WEB", "IOS"]
-        # Eliminar duplicados preservando orden
-        seen = set()
-        candidates = [c for c in candidates if not (c in seen or seen.add(c))]
+        candidates: List[Optional[str]] = [None]
+        if self.client:
+            candidates.append(self.client)
+        candidates.extend(["ANDROID", "WEB", "IOS"])
 
-        last_error = None
-        for attempt_client in candidates:
-            opts = build_opts(attempt_client) if attempt_client else base_opts
+        seen = set()
+        ordered_candidates = []
+        for candidate in candidates:
+            key = candidate.upper() if isinstance(candidate, str) else None
+            if key not in seen:
+                seen.add(key)
+                ordered_candidates.append(candidate)
+
+        last_error: Optional[Exception] = None
+        for attempt_client in ordered_candidates:
+            opts = build_opts(attempt_client)
             try:
                 with yt_dlp.YoutubeDL(opts) as ydl:
-                    self._info = ydl.extract_info(self.url, download=False)
-                self.client = attempt_client or "default"
-                self.extractor_args = opts.get("extractor_args", {})
-                return
-            except Exception as e:
-                last_error = e
-                continue
+                    info = ydl.extract_info(self.url, download=False)
+                if info:
+                    self._info = info
+                    self.client = (attempt_client or "default").upper()
+                    self.extractor_args = opts.get("extractor_args", {})
+                    return
+            except Exception as exc:
+                last_error = exc
 
-        # Si todos fallan, lanzar el último error
-        raise last_error if last_error else RuntimeError("No se pudo obtener información de YouTube")
+        if last_error is not None:
+            raise last_error
+        raise RuntimeError("No se pudo obtener información de YouTube")
 
-    # -------- propiedades compatibles con pytubefix.YouTube --------
     @property
     def title(self):
         return self._info.get("title") if self._info else None
@@ -356,14 +377,13 @@ class YTDLYouTube:
     def publish_date(self):
         if not self._info:
             return None
-        d = self._info.get("upload_date")
-        if d and len(d) == 8:
-            return f"{d[:4]}-{d[4:6]}-{d[6:]}"
+        upload_date = self._info.get("upload_date")
+        if upload_date and len(upload_date) == 8:
+            return f"{upload_date[:4]}-{upload_date[4:6]}-{upload_date[6:]}"
         return None
 
     @property
     def player_response(self):
-        """Estructura mínima para compatibilidad con fetch_best_thumbnail."""
         if not self._info:
             return {}
         thumbnails = self._info.get("thumbnails", []) or []
@@ -381,16 +401,20 @@ class YTDLYouTube:
         return YTDLStreamList(formats, self)
 
     def register_on_progress_callback(self, cb: Callable) -> None:
-        self._progress_callbacks.append(cb)
+        with self._callbacks_lock:
+            self._progress_callbacks.append(cb)
 
     def unregister_on_progress_callback(self, cb: Callable) -> None:
-        """Remove one UI progress listener after its download has finished."""
-        try:
-            self._progress_callbacks.remove(cb)
-        except ValueError:
-            pass
+        with self._callbacks_lock:
+            try:
+                self._progress_callbacks.remove(cb)
+            except ValueError:
+                pass
+
+    def get_progress_callbacks(self) -> List[Callable]:
+        with self._callbacks_lock:
+            return list(self._progress_callbacks)
 
 
-# Alias para importación directa como en pytubefix
 YouTube = YTDLYouTube
 Stream = YTDLStream
