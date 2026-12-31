@@ -100,6 +100,23 @@ QPushButton#titleControl {
     min-width: 36px; max-width: 36px; min-height: 34px; max-height: 34px;
     padding: 0; background: transparent; border: 0; border-radius: 9px;
 }
+QPushButton#titleSettings {
+    min-height: 32px;
+    padding: 0 14px;
+    color: #d8cff8;
+    background-color: rgba(255, 255, 255, 14);
+    border: 1px solid rgba(255, 255, 255, 30);
+    border-radius: 10px;
+    font-size: 9pt;
+    font-weight: 600;
+}
+QPushButton#titleSettings:hover {
+    background-color: rgba(255, 255, 255, 26);
+    border-color: rgba(207, 185, 255, 112);
+}
+QPushButton#titleSettings:pressed {
+    background-color: rgba(149, 108, 232, 70);
+}
 QPushButton#titleControl:hover { background-color: rgba(255, 255, 255, 24); }
 QPushButton#closeControl:hover { background-color: #c43d68; }
 

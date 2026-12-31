@@ -8,11 +8,25 @@ import re
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import QPoint, QSize, Qt, QThread, QTimer, Slot
+import webbrowser
+from PySide6.QtCore import (
+    QPoint,
+    QPropertyAnimation,
+    QSize,
+    Qt,
+    QThread,
+    QTimer,
+    QUrl,
+    QEasingCurve,
+    Slot,
+)
 from PySide6.QtGui import QColor, QFont, QFontDatabase, QIcon, QImage, QPalette, QPixmap
+from PySide6.QtNetwork import QNetworkAccessManager, QNetworkRequest, QNetworkReply
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
+    QDialog,
+    QDialogButtonBox,
     QFileDialog,
     QFrame,
     QGraphicsDropShadowEffect,
@@ -24,12 +38,16 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QSizeGrip,
+    QSizePolicy,
+    QSpacerItem,
     QVBoxLayout,
     QWidget,
 )
 
 import storage
 from workers import AnalysisWorker, DownloadWorker
+from consts import LOCAL_VERSION, GITHUB_REPO
+from utils import is_newer_version, tiene_conexion
 
 
 APP_NAME = "Youtube-JOMB"
@@ -132,6 +150,326 @@ def _apply_windows_backdrop(hwnd: int) -> str:
         return "translucent"
 
 
+class AlertDialog(QDialog):
+    """Alerta modal tipo tarjeta emergente (éxito o error). Bloqueante hasta que el usuario la cierra."""
+
+    def __init__(
+        self,
+        parent: QWidget | None,
+        title: str,
+        message: str,
+        tone: str = "success",
+    ):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.setWindowIcon(_brand_icon())
+        self.setModal(True)
+        self.setMinimumWidth(420)
+        self.setWindowFlags(
+            self.windowFlags()
+            & ~Qt.WindowType.WindowContextHelpButtonHint
+            | Qt.WindowType.WindowCloseButtonHint
+        )
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(24, 22, 24, 22)
+        layout.setSpacing(16)
+
+        # Encabezado con ícono y título
+        header_row = QHBoxLayout()
+        header_row.setSpacing(12)
+
+        icon_label = QLabel("✔" if tone == "success" else "✖")
+        icon_label.setObjectName("alertIcon")
+        icon_label.setFixedSize(28, 28)
+        icon_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        header_row.addWidget(icon_label)
+
+        title_label = QLabel(title)
+        title_label.setObjectName("alertTitle")
+        header_row.addWidget(title_label, 1)
+        layout.addLayout(header_row)
+
+        # Mensaje
+        msg_label = QLabel(message)
+        msg_label.setObjectName("alertMessage")
+        msg_label.setWordWrap(True)
+        msg_label.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred
+        )
+        layout.addWidget(msg_label, 1)
+
+        # Botón aceptar
+        btn_ok = QPushButton("Aceptar")
+        btn_ok.setObjectName("alertOk")
+        btn_ok.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_ok.clicked.connect(self.accept)
+        btn_row = QHBoxLayout()
+        btn_row.addStretch(1)
+        btn_row.addWidget(btn_ok)
+        layout.addLayout(btn_row)
+
+        # Colores según tono
+        if tone == "success":
+            bg = QColor("#16a34a")
+            text = QColor("#ffffff")
+            icon_color = QColor("#ffffff")
+        else:
+            bg = QColor("#dc2626")
+            text = QColor("#ffffff")
+            icon_color = QColor("#ffffff")
+
+        self.setStyleSheet(
+            f"""
+            QDialog {{
+                background-color: rgba(17, 13, 31, 230);
+                border: 1px solid rgba(255, 255, 255, 40);
+                border-radius: 16px;
+            }}
+            #alertIcon {{
+                color: {icon_color.name()};
+                font-weight: 800;
+                font-size: 16pt;
+                background-color: {bg.name()};
+                border: none;
+                border-radius: 14px;
+            }}
+            #alertTitle {{
+                color: #f6f1ff;
+                font-size: 12pt;
+                font-weight: 700;
+                background: transparent;
+                border: none;
+            }}
+            #alertMessage {{
+                color: #d3cae7;
+                font-size: 10pt;
+                background: transparent;
+                border: none;
+            }}
+            #alertMessage[role="error"] {{
+                color: #ff9aa7;
+            }}
+            QPushButton#alertOk {{
+                min-height: 38px;
+                min-width: 100px;
+                color: #ffffff;
+                background-color: #855ce0;
+                border: 1px solid #a17bea;
+                border-radius: 11px;
+                font-weight: 600;
+                font-size: 10pt;
+            }}
+            QPushButton#alertOk:hover {{
+                background-color: #9870ed;
+                border-color: #c0a8ff;
+            }}
+            QPushButton#alertOk:pressed {{
+                background-color: #7049c5;
+            }}
+            """
+        )
+
+        # Aplicar rol de color al mensaje para tono error
+        if tone == "error":
+            msg_label.setProperty("role", "error")
+            msg_label.style().unpolish(msg_label)
+            msg_label.style().polish(msg_label)
+
+
+class SettingsDialog(QDialog):
+    """Diálogo de configuración: muestra versión y permite cambiar el tema."""
+
+    def __init__(self, parent: "MainWindow"):
+        super().__init__(parent)
+        self.window = parent
+        self.setWindowTitle("Configuración")
+        self.setWindowIcon(_brand_icon())
+        self.setMinimumWidth(420)
+        self.setModal(True)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(24, 22, 24, 22)
+        layout.setSpacing(18)
+
+        title = QLabel("Configuración")
+        title.setObjectName("settingsTitle")
+        title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(title)
+
+        ver_card = QFrame()
+        ver_card.setObjectName("settingsCard")
+        ver_layout = QVBoxLayout(ver_card)
+        ver_layout.setContentsMargins(18, 16, 18, 16)
+        ver_layout.setSpacing(10)
+
+        ver_label = QLabel("Versión de la aplicación")
+        ver_label.setProperty("role", "eyebrow")
+        ver_layout.addWidget(ver_label)
+
+        ver_value = QLabel(LOCAL_VERSION or "0.0.0")
+        ver_value.setObjectName("settingsVersion")
+        ver_layout.addWidget(ver_value)
+        layout.addWidget(ver_card)
+
+        theme_card = QFrame()
+        theme_card.setObjectName("settingsCard")
+        theme_layout = QVBoxLayout(theme_card)
+        theme_layout.setContentsMargins(18, 16, 18, 16)
+        theme_layout.setSpacing(10)
+
+        theme_label = QLabel("Tema de la interfaz")
+        theme_label.setProperty("role", "eyebrow")
+        theme_layout.addWidget(theme_label)
+
+        self.theme_combo = QComboBox()
+        self.theme_combo.addItems(["Oscuro", "Claro"])
+        current = self.window._state.get("theme", "Oscuro")
+        self.theme_combo.setCurrentText(current)
+        theme_layout.addWidget(self.theme_combo)
+        layout.addWidget(theme_card)
+
+        # --- Actualizaciones ---
+        update_card = QFrame()
+        update_card.setObjectName("settingsCard")
+        update_layout = QVBoxLayout(update_card)
+        update_layout.setContentsMargins(18, 16, 18, 16)
+        update_layout.setSpacing(10)
+
+        update_label = QLabel("Actualizaciones de la aplicación")
+        update_label.setProperty("role", "eyebrow")
+        update_layout.addWidget(update_label)
+
+        self.btn_check_updates = QPushButton("Buscar actualizaciones")
+        self.btn_check_updates.setObjectName("updateButton")
+        self.btn_check_updates.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_check_updates.clicked.connect(self._check_updates)
+        update_layout.addWidget(self.btn_check_updates)
+
+        self.update_status = QLabel("")
+        self.update_status.setProperty("role", "small")
+        self.update_status.setWordWrap(True)
+        update_layout.addWidget(self.update_status)
+
+        last_check = self.window._state.get("ultima_version_check", "")
+        if last_check:
+            self.update_status.setText(f"Última verificación: {last_check}")
+
+        layout.addWidget(update_card)
+
+        layout.addSpacerItem(QSpacerItem(20, 20, QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Expanding))
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self._apply)
+        buttons.rejected.connect(self.reject)
+        buttons.setObjectName("settingsButtons")
+        layout.addWidget(buttons)
+
+        self._load_stylesheet()
+
+        self._net_manager = QNetworkAccessManager(self)
+        self._net_manager.finished.connect(self._on_update_reply)
+
+    def _load_stylesheet(self) -> None:
+        path = resource_path("ui", "styles", "dark.qss")
+        try:
+            base = path.read_text(encoding="utf-8")
+        except OSError:
+            base = ""
+        extra = """
+        #settingsTitle { font-size: 15pt; font-weight: 700; color: #f6f1ff; margin-bottom: 4px; }
+        #settingsCard {
+            background-color: rgba(34, 25, 54, 160);
+            border: 1px solid rgba(255, 255, 255, 28);
+            border-radius: 14px;
+        }
+        #settingsVersion { font-size: 12pt; font-weight: 600; color: #c7bdf5; }
+        QDialogButtonBox QPushButton {
+            min-height: 38px;
+            min-width: 90px;
+            font-weight: 600;
+        }
+        """
+        self.setStyleSheet(base + extra)
+
+    def _apply(self) -> None:
+        theme = self.theme_combo.currentText()
+        self.window._state["theme"] = theme
+        storage.save_app_state(self.window._state)
+        self.window.apply_theme(theme)
+        self.accept()
+
+    def _check_updates(self) -> None:
+        if not tiene_conexion():
+            self.update_status.setText("Sin conexión a internet.")
+            self._show_alert("Sin conexión", "No se pudo conectar a internet para buscar actualizaciones.", tone="error")
+            return
+
+        self.btn_check_updates.setEnabled(False)
+        self.btn_check_updates.setText("Buscando…")
+        self.update_status.setText("Buscando actualizaciones…")
+
+        url = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+        request = QNetworkRequest(QUrl(url))
+        request.setHeader(QNetworkRequest.KnownHeaders.UserAgentHeader, "Youtube-JOMB Updater")
+        self._net_manager.get(request)
+
+    def _on_update_reply(self, reply: QNetworkReply) -> None:
+        self.btn_check_updates.setEnabled(True)
+        self.btn_check_updates.setText("Buscar actualizaciones")
+
+        error = reply.error()
+        if error != QNetworkReply.NetworkError.NoError:
+            self.update_status.setText("Error al consultar actualizaciones.")
+            reply.deleteLater()
+            self._show_alert("Error", "No se pudo comprobar actualizaciones. Inténtalo más tarde.", tone="error")
+            return
+
+        data = reply.readAll().data()
+        reply.deleteLater()
+
+        try:
+            import json
+            release = json.loads(data.decode("utf-8"))
+        except Exception:
+            self.update_status.setText("Respuesta inválida del servidor.")
+            return
+
+        tag_name = release.get("tag_name", "")
+        html_url = release.get("html_url", "")
+        remote_version = tag_name.lstrip("v")
+
+        if not remote_version:
+            self.update_status.setText("No se pudo leer la versión remota.")
+            return
+
+        from datetime import datetime
+        self.window._state["ultima_version_check"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+        storage.save_app_state(self.window._state)
+        self.update_status.setText(f"Última verificación: {self.window._state['ultima_version_check']}")
+
+        if is_newer_version(remote_version, LOCAL_VERSION or "0.0.0"):
+            self._show_alert(
+                "Actualización disponible",
+                f"Hay una nueva versión {remote_version} disponible (actual: {LOCAL_VERSION}).",
+                tone="success",
+            )
+            resp = QMessageBox.question(
+                self,
+                "Descargar actualización",
+                f"¿Desea abrir la página de descarga de la versión {remote_version}?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+            if resp == QMessageBox.StandardButton.Yes:
+                webbrowser.open(html_url)
+        else:
+            self._show_alert(
+                "Sin actualizaciones",
+                f"Ya tienes la versión más reciente ({LOCAL_VERSION}).",
+                tone="success",
+            )
+
+
 class TitleBar(QWidget):
     def __init__(self, window: "MainWindow"):
         super().__init__(window)
@@ -156,6 +494,13 @@ class TitleBar(QWidget):
         title = QLabel("Youtube-JOMB")
         title.setObjectName("brandTitle")
         row.addWidget(title)
+
+        self.settings_button = QPushButton("Configuración")
+        self.settings_button.setObjectName("titleSettings")
+        self.settings_button.setToolTip("Abrir configuración (versión y tema)")
+        self.settings_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        row.addWidget(self.settings_button)
+
         row.addStretch(1)
 
         self.minimize_button = self._control("Minimizar", "minimize.svg")
@@ -249,6 +594,9 @@ class MainWindow(QMainWindow):
         self.url_input.setAccessibleName("Enlace de YouTube")
         self.url_input.setClearButtonEnabled(True)
         self.url_input.setText(self._state.get("last_url", ""))
+        self.url_input.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
+        )
         self.analyze_button = QPushButton("Analizar")
         self.analyze_button.setObjectName("primaryButton")
         self.analyze_button.setMinimumWidth(135)
@@ -294,12 +642,18 @@ class MainWindow(QMainWindow):
         self.mode_combo = QComboBox()
         self.mode_combo.addItems(["Vídeo · MP4", "Audio · MP3"])
         self.mode_combo.setAccessibleName("Formato de salida")
+        self.mode_combo.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
+        )
         last_type = self._state.get("last_type", "")
         if last_type in ("Vídeo · MP4", "Audio · MP3"):
             self.mode_combo.setCurrentText(last_type)
         self.quality_combo = QComboBox()
         self.quality_combo.addItem("Analiza un enlace primero")
         self.quality_combo.setAccessibleName("Calidad de salida")
+        self.quality_combo.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
+        )
         self.mode_combo.currentIndexChanged.connect(self._sync_qualities)
         setting_row.addWidget(self._labeled_control("FORMATO", self.mode_combo), 1)
         setting_row.addWidget(self._labeled_control("CALIDAD", self.quality_combo), 1)
@@ -308,6 +662,9 @@ class MainWindow(QMainWindow):
         self.filename_input = QLineEdit()
         self.filename_input.setPlaceholderText("Nombre del archivo")
         self.filename_input.setAccessibleName("Nombre del archivo de salida")
+        self.filename_input.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
+        )
         settings_layout.addWidget(self._labeled_control("GUARDAR COMO", self.filename_input))
 
         folder_row = QHBoxLayout()
@@ -316,6 +673,9 @@ class MainWindow(QMainWindow):
         self.folder_input = QLineEdit(default_folder)
         self.folder_input.setAccessibleName("Carpeta de destino")
         self.folder_input.setClearButtonEnabled(True)
+        self.folder_input.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
+        )
         self.browse_button = QPushButton("Elegir")
         self.browse_button.setIcon(_icon("folder.svg"))
         self.browse_button.setAccessibleName("Elegir carpeta de destino")
@@ -363,6 +723,7 @@ class MainWindow(QMainWindow):
         footer_row.addWidget(self.size_grip, 0, Qt.AlignmentFlag.AlignRight)
         footer_layout.addLayout(footer_row)
         shell_layout.addWidget(footer)
+        shell_layout.addStretch(1)
 
         for field in (self.url_input, self.filename_input, self.folder_input):
             pal = field.palette()
@@ -370,6 +731,9 @@ class MainWindow(QMainWindow):
             field.setPalette(pal)
 
         self._load_stylesheet()
+        self.apply_theme(self._state.get("theme", "Oscuro"), save=False)
+
+        self.title_bar.settings_button.clicked.connect(self._open_settings)
 
     @staticmethod
     def _card() -> tuple[QFrame, QVBoxLayout]:
@@ -404,13 +768,14 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(0, lambda: _apply_windows_backdrop(int(self.winId())))
 
     def toggle_maximized(self) -> None:
+        icon_suffix = "_light.svg" if self._state.get("theme", "Oscuro") == "Claro" else ".svg"
         if self.isMaximized():
             self.showNormal()
-            self.title_bar.maximize_button.setIcon(_icon("maximize.svg"))
+            self.title_bar.maximize_button.setIcon(_icon(f"maximize{icon_suffix}"))
             self.title_bar.maximize_button.setAccessibleName("Maximizar")
         else:
             self.showMaximized()
-            self.title_bar.maximize_button.setIcon(_icon("restore.svg"))
+            self.title_bar.maximize_button.setIcon(_icon(f"restore{icon_suffix}"))
             self.title_bar.maximize_button.setAccessibleName("Restaurar")
 
     def choose_folder(self) -> None:
@@ -648,6 +1013,7 @@ class MainWindow(QMainWindow):
         self.log_label.setText(output)
         self.speed_label.clear()
         self.progress_bar.setValue(100)
+        self._show_success("Descarga completada correctamente.")
 
     @Slot()
     def _on_download_cancelled(self) -> None:
@@ -667,6 +1033,14 @@ class MainWindow(QMainWindow):
         silent = self._active_task == "analysis" and self._silent_analysis
         self._show_error(self._friendly_error(error), popup=not silent)
 
+    def _show_alert(self, title: str, message: str, tone: str = "success") -> None:
+        """Muestra una alerta modal tipo tarjeta emergente (éxito o error)."""
+        dlg = AlertDialog(self, title, message, tone=tone)
+        dlg.exec()
+
+    def _show_success(self, message: str) -> None:
+        self._show_alert("Descarga exitosa", message, tone="success")
+
     def _show_error(self, message: str, popup: bool = True) -> None:
         self.status_label.setProperty("tone", "error")
         self._repolish(self.status_label)
@@ -674,6 +1048,8 @@ class MainWindow(QMainWindow):
         self.log_label.setText("")
         if self._active_task == "download":
             self.speed_label.clear()
+        # Alerta modal tipo tarjeta emergente
+        self._show_alert("No se pudo completar", message, tone="error")
         if popup:
             QMessageBox.warning(self, "No se pudo completar", message)
 
@@ -702,6 +1078,32 @@ class MainWindow(QMainWindow):
         widget.style().unpolish(widget)
         widget.style().polish(widget)
         widget.update()
+
+    def apply_theme(self, theme: str, save: bool = True) -> None:
+        """Aplica la hoja de estilos clara u oscura según el tema."""
+        file_name = "light.qss" if theme == "Claro" else "dark.qss"
+        stylesheet = resource_path("ui", "styles", file_name)
+        try:
+            self.setStyleSheet(stylesheet.read_text(encoding="utf-8"))
+        except OSError as exc:
+            print(f"No se pudo cargar el estilo {file_name}: {exc!r}")
+
+        # Actualizar iconos de la barra de título según el tema
+        icon_suffix = "_light.svg" if theme == "Claro" else ".svg"
+        self.title_bar.minimize_button.setIcon(_icon(f"minimize{icon_suffix}"))
+        self.title_bar.maximize_button.setIcon(_icon(f"maximize{icon_suffix}"))
+        self.title_bar.close_button.setIcon(_icon(f"close{icon_suffix}"))
+        # Restaurar puede estar visible si está maximizado
+        if self.title_bar.maximize_button.accessibleName() == "Restaurar":
+            self.title_bar.maximize_button.setIcon(_icon(f"restore{icon_suffix}"))
+
+        if save:
+            self._state["theme"] = theme
+            storage.save_app_state(self._state)
+
+    def _open_settings(self) -> None:
+        dialog = SettingsDialog(self)
+        dialog.exec()
 
     def closeEvent(self, event) -> None:
         self._closing = True

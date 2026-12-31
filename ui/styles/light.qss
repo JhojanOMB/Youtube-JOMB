@@ -1,0 +1,135 @@
+QWidget {
+    color: #1a1823;
+    font-family: "Outfit", "Segoe UI", sans-serif;
+    font-size: 10pt;
+}
+
+#windowRoot { background: transparent; }
+#glassShell {
+    background-color: rgba(248, 246, 252, 210);
+    border: 1px solid rgba(90, 70, 160, 70);
+    border-radius: 22px;
+}
+#titleBar { background: transparent; border: none; }
+#brandLogo {
+    background-color: rgba(133, 92, 224, 45);
+    border: 1px solid rgba(160, 130, 240, 110);
+    border-radius: 10px;
+}
+#brandTitle { font-size: 11pt; font-weight: 600; color: #2d2a45; }
+#brandSubtitle { color: #8a82a0; font-size: 8pt; }
+#thumbnail {
+    color: #8a82a0;
+    background-color: rgba(235, 230, 245, 160);
+    border: 1px solid rgba(90, 70, 160, 70);
+    border-radius: 12px;
+}
+#footerCard { background: transparent; border: none; }
+
+QFrame[card="true"] {
+    background-color: rgba(255, 255, 255, 200);
+    border: 1px solid rgba(90, 70, 160, 55);
+    border-radius: 16px;
+}
+QLabel[role="eyebrow"] {
+    color: #855ce0;
+    font-size: 8pt;
+    font-weight: 700;
+    letter-spacing: 1px;
+}
+QLabel[role="heading"] { font-size: 18pt; font-weight: 700; color: #1a1823; }
+QLabel[role="videoTitle"] { font-size: 12pt; font-weight: 600; color: #1a1823; }
+QLabel[role="muted"] { color: #6e6682; }
+QLabel[role="small"] { color: #8a82a0; font-size: 8pt; }
+QLabel[role="status"] { color: #4a4560; }
+QLabel[role="status"][tone="error"] { color: #d45066; }
+QLabel[role="status"][tone="success"] { color: #2e9e6b; }
+
+QLineEdit, QComboBox {
+    min-height: 42px;
+    padding: 0 13px;
+    color: #1a1823;
+    background-color: rgba(255, 255, 255, 210);
+    border: 1px solid rgba(133, 92, 224, 90);
+    border-radius: 11px;
+    selection-background-color: #855ce0;
+}
+QLineEdit:hover, QComboBox:hover { border-color: rgba(149, 108, 232, 150); }
+QLineEdit:focus, QComboBox:focus { border: 1px solid #855ce0; background-color: #ffffff; }
+QComboBox::drop-down { width: 32px; border: 0; background: transparent; }
+QComboBox QAbstractItemView {
+    color: #1a1823;
+    background-color: #ffffff;
+    border: 1px solid #b8aef0;
+    selection-background-color: #d8cff8;
+    outline: none;
+    padding: 5px;
+}
+
+QPushButton {
+    min-height: 40px;
+    padding: 0 14px;
+    color: #1a1823;
+    background-color: rgba(255, 255, 255, 200);
+    border: 1px solid rgba(133, 92, 224, 70);
+    border-radius: 11px;
+    font-weight: 600;
+}
+QPushButton:hover { background-color: rgba(133, 92, 224, 30); border-color: #855ce0; }
+QPushButton:pressed { background-color: rgba(133, 92, 224, 60); }
+QPushButton:focus { border: 1px solid #855ce0; }
+QPushButton:disabled {
+    color: #a8a2bd;
+    background-color: rgba(255, 255, 255, 120);
+    border-color: rgba(133, 92, 224, 30);
+}
+QPushButton#primaryButton {
+    color: #ffffff;
+    background-color: #855ce0;
+    border: 1px solid #a17bea;
+    font-size: 11pt;
+}
+QPushButton#primaryButton:hover { background-color: #9870ed; border-color: #c0a8ff; }
+QPushButton#primaryButton:pressed { background-color: #7049c5; }
+QPushButton#primaryButton:disabled {
+    color: #a8a2bd;
+    background-color: rgba(255, 255, 255, 120);
+    border-color: rgba(133, 92, 224, 30);
+}
+QPushButton#titleControl {
+    min-width: 36px; max-width: 36px; min-height: 34px; max-height: 34px;
+    padding: 0; background: transparent; border: 0; border-radius: 9px;
+}
+QPushButton#titleSettings {
+    min-height: 32px;
+    padding: 0 14px;
+    color: #4a4560;
+    background-color: rgba(255, 255, 255, 200);
+    border: 1px solid rgba(133, 92, 224, 70);
+    border-radius: 10px;
+    font-size: 9pt;
+    font-weight: 600;
+}
+QPushButton#titleSettings:hover {
+    background-color: rgba(133, 92, 224, 30);
+    border-color: #855ce0;
+}
+QPushButton#titleSettings:pressed {
+    background-color: rgba(133, 92, 224, 60);
+}
+QPushButton#titleControl:hover { background-color: rgba(133, 92, 224, 24); }
+QPushButton#closeControl:hover { background-color: #c43d68; }
+
+QProgressBar {
+    min-height: 9px; max-height: 9px;
+    background-color: rgba(133, 92, 224, 22);
+    border: none; border-radius: 4px;
+    text-align: center;
+}
+QProgressBar::chunk { background-color: #855ce0; border-radius: 4px; }
+QScrollBar:vertical { background: transparent; width: 9px; margin: 2px; }
+QScrollBar::handle:vertical { background: rgba(133, 92, 224, 100); min-height: 26px; border-radius: 4px; }
+QScrollBar::handle:vertical:hover { background: rgba(133, 92, 224, 160); }
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical,
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; border: none; height: 0; }
+QSizeGrip { width: 16px; height: 16px; }
