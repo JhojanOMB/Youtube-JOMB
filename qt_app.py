@@ -784,6 +784,9 @@ class MainWindow(QMainWindow):
         )
         if folder:
             self.folder_input.setText(folder)
+            # Guardar la última carpeta elegida internamente
+            self._state["last_folder"] = folder
+            storage.save_app_state(self._state)
 
     def _set_busy(self, busy: bool, task: str = "") -> None:
         self._active_task = task if busy else ""
@@ -1123,6 +1126,11 @@ class MainWindow(QMainWindow):
                 print("Advertencia: el hilo de trabajo no cerró a tiempo; se omite terminate().")
         self._worker = None
         self._thread = None
+        # Persistir configuración (última carpeta, tema, última URL, último tipo) al cerrar
+        try:
+            storage.save_app_state(self._state)
+        except Exception as exc:
+            print(f"No se pudo guardar la configuración al cerrar: {exc!r}")
         event.accept()
 
 
